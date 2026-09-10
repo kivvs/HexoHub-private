@@ -187,14 +187,22 @@ const WindowsCompat = {
    * 包装命令：Windows 用 PowerShell（UTF-8），其他平台直接返回
    * 注意：必须追加 `; exit $LASTEXITCODE`，否则 PowerShell 在外部命令写 stderr
    * （如 git push 的进度信息）时会误判为失败，导致退出码非 0
+   *
+   * 为什么用 -EncodedCommand 而不是 -Command "..."：
+   * exec 的 shell:true 会走 cmd.exe /d /s /c，命令行要经过
+   * cmd.exe → powershell.exe 两层解析。"" 双引号转义是 cmd 的约定，
+   * powershell.exe 的原生参数解析不识别它，内层引号一旦失配就会报
+   * ParserError: TerminatorExpectedAtEndOfString（字符串缺少终止符）。
+   * -EncodedCommand 接收 UTF-16LE Base64，纯 ASCII、零引号、零转义，
+   * 对两层解析完全免疫，且天然支持中文标题等任意 Unicode 内容。
    */
   wrapCommand: (command) => {
     if (!WindowsCompat.isWindows()) {
       return command;
     }
-    // 使用更安全的转义方式，避免影响标题内容
-    const escaped = command.replace(/"/g, '""');
-    return `powershell -NoProfile -Command "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ${escaped}; exit $LASTEXITCODE"`;
+    const script = `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ${command}; exit $LASTEXITCODE`;
+    const encoded = Buffer.from(script, 'utf16le').toString('base64');
+    return `powershell -NoProfile -EncodedCommand ${encoded}`;
   }
 };
 

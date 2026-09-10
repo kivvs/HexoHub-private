@@ -268,7 +268,12 @@ This project uses the [MIT](https://choosealicense.com/licenses/mit/) license. P
 
 # Changelog
 For more logs, please check releases
-## v3.8.x (Latest)
+## v3.9.0 (Latest)
+- Fixed **all command executions failing on Windows** (git operations, creating posts, pushing, etc. failing with `TerminatorExpectedAtEndOfString`)
+  - Root cause: the `""` double-quote escaping used for `powershell -Command "..."` is not honored by PowerShell's native command-line parsing after passing through cmd.exe, leaving quotes unbalanced
+  - Fix: commands are now passed via `powershell -EncodedCommand` (UTF-16LE Base64), eliminating quote escaping entirely and fully supporting Unicode content such as Chinese post titles
+
+## v3.8.x
 - **AI Assistant Diagnosis**: describe a problem and get AI-powered cause analysis & step-by-step solutions using software/system/project-log context
 - **Online theme library**: bundled official hexo.io catalog (440+ themes) with search, one-click SSH install & switch
 - **Smart theme validation & auto-rollback**: switching any theme auto-validates generation and rolls back on failure - no more blank pages
