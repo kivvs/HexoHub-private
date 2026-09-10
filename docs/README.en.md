@@ -268,7 +268,13 @@ This project uses the [MIT](https://choosealicense.com/licenses/mit/) license. P
 
 # Changelog
 For more logs, please check releases
-## v3.9.1 (Latest)
+## v3.9.2 (Latest)
+- Fixed **"Extract Images" failing to detect images**: the previous implementation only accepted remote `http(s)://` sources, so **local absolute paths** written by editors like Typora (`C:\Users\...\image.png`) were filtered out — making both `<img>` and `![]()` syntax appear unrecognized
+  - Broader syntax support: `<img>` (double/single/unquoted attributes, any attribute order, multi-line), `<image>` (paired closing tag, `href`/`xlink:href`), lazy-load fallbacks (`data-src`/`data-original`/`data-lazy-src`/`data-actualsrc`/`data-echo`/`srcset`), Markdown inline (with `"title"`, `<paths with spaces>`), and Markdown reference style (`![alt][id]` with `[id]: url`)
+  - Source classification: `http(s)` / `//host` are downloaded; `file:///C:/...`, `C:\...`, `\\server\share\...` are copied locally (raw bytes preserved, URL-decoded automatically); site-relative and `data:`/`blob:` references are skipped
+  - Safety: image syntax inside fenced code blocks, inline code, and HTML comments is no longer extracted, so XSS/PoC sample code is never rewritten
+
+## v3.9.1
 - Fixed **the editor flashing and falling back to the post list right after opening an article**
   - Root cause: the main process `did-fail-load` handler did not distinguish main frame from sub-frames. The giscus comment iframe in the preview pane is refused by CSP on `file://` pages (`ERR_BLOCKED_BY_RESPONSE`), and that sub-frame failure still triggered a full-window `loadFile` reload
   - Fix: `did-fail-load` now only handles main-frame failures, ignores sub-frames and `ERR_ABORTED (-3)`, and retries the fallback load at most once

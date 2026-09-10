@@ -213,7 +213,13 @@ i18n.init({
 
 # 更改日志
 更多日志请移步release查看
-## v3.9.1（最新）
+## v3.9.2（最新）
+- 修复 **「提取图片」识别不出图片**的问题：原实现只认 `http(s)://` 开头的远程图片，Typora 等编辑器写入的**本地绝对路径**（`C:\Users\...\image.png`）会被直接过滤掉，导致 `<img>` 与 `![]()` 语法双双"识别不出来"
+  - 语法适配扩充：`<img>`（双引号/单引号/无引号、属性顺序不限、跨行）、`<image>`（含成对闭合标签、`href`/`xlink:href`）、懒加载回退（`data-src`/`data-original`/`data-lazy-src`/`data-actualsrc`/`data-echo`/`srcset`）、Markdown 行内（含 `"title"`、`<含空格路径>`）、Markdown 引用式（`![alt][id]` + `[id]: url`）
+  - 来源分类：`http(s)` / `//host` 走下载；`file:///C:/...`、`C:\...`、`\\server\share\...` 走本地复制（保留原始字节、自动 URL 解码）；站内相对引用与 `data:`/`blob:` 自动跳过
+  - 安全跳过：围栏代码块、行内代码、HTML 注释内的图片语法不再被误提取（避免改坏 XSS/PoC 示例代码）
+
+## v3.9.1
 - 修复 **打开文章编辑器后闪一下就退回文章列表**的问题
   - 根因：主进程 `did-fail-load` 未区分主/子框架，预览区 giscus 评论 iframe 在 `file://` 页面下被 CSP 拒绝加载（`ERR_BLOCKED_BY_RESPONSE`），该事件却触发了整页 `loadFile` 重载
   - 方案：`did-fail-load` 仅处理主框架失败，忽略子框架与 `ERR_ABORTED(-3)`，备用加载只重试一次

@@ -98,7 +98,7 @@ import {
   isAppThemeDark,
   setAppTheme,
 } from '@/lib/theme';
-import { findImageSources, inferImageExtension, replaceImageSources, cleanRichTextHtml } from '@/lib/extract-images';
+import { findImageSources, inferImageExtension, replaceImageSources, cleanRichTextHtml, resolveLocalImagePath, isExtractableImageSrc } from '@/lib/extract-images';
 
 interface Post {
   name: string;
@@ -1145,6 +1145,18 @@ export default function Home() {
     await ipcRenderer.invoke('write-file-from-buffer', destinationPath, bytes);
   };
 
+  // 将本地图片（Typora 绝对路径 / file:// 引用）复制到 source/images（兼容 Electron 与 Tauri）
+  const copyLocalImageToSourceImages = async (sourcePath: string, destinationPath: string) => {
+    if (isTauri()) {
+      const { invoke } = await import('@tauri-apps/api/core');
+      await invoke('copy_file', { sourcePath, destinationPath });
+      return;
+    }
+
+    const ipcRenderer = await getIpcRenderer();
+    await ipcRenderer.invoke('copy-file', sourcePath, destinationPath);
+  };
+
   // 下载远程图片并返回字节数组
   const downloadRemoteImage = async (src: string): Promise<{ bytes: Uint8Array; contentType?: string | null }> => {
     if (isTauri()) {
@@ -1180,14 +1192,15 @@ export default function Home() {
     }
 
     const matches = findImageSources(postContent);
-    const remoteMatches = matches.filter((m) => /^https?:\/\//i.test(m.src));
+    // 远程链接与本地文件（Typora 绝对路径 / file:// 引用）都可以提取；站内相对引用跳过
+    const targets = matches.filter((m) => isExtractableImageSrc(m.src));
 
-    if (remoteMatches.length === 0) {
+    if (targets.length === 0) {
       toast({
         title: language === 'zh' ? '没有可提取的图片' : 'No images to extract',
         description: language === 'zh'
-          ? '当前文章中没有发现外部网络图片引用（<img> 或 Markdown 图片语法）'
-          : 'No external image references found in the current post',
+          ? '当前文章中没有发现可提取的图片引用（支持 <img>、<image>、Markdown ![]() 及引用式语法，且 src 为网络链接或本地文件路径）'
+          : 'No extractable image references found (supports <img>, <image>, Markdown ![]() and reference-style syntax with remote or local paths)',
         variant: 'error',
       });
       return;
@@ -1216,24 +1229,38 @@ export default function Home() {
       // （避免在循环内基于未更新的 state 展开导致关联被覆盖丢失）
       const nextTags: Record<string, string> = { ...imageArticleTags };
 
-      for (let index = 0; index < remoteMatches.length; index++) {
-        const match = remoteMatches[index];
+      for (let index = 0; index < targets.length; index++) {
+        const match = targets[index];
         const sequence = index + 1;
 
         try {
-          const { bytes, contentType } = await downloadRemoteImage(match.src);
-          const extension = inferImageExtension(match.src, contentType);
-
           // 生成目标文件名：文章名-序号.扩展名，重名时递增序号
-          let candidateName = `${postBaseName}-${sequence}.${extension}`;
-          let collisionIndex = 1;
-          while (existingNames.includes(candidateName)) {
-            collisionIndex += 1;
-            candidateName = `${postBaseName}-${sequence}-${collisionIndex}.${extension}`;
+          const buildCandidateName = (extension: string) => {
+            let name = `${postBaseName}-${sequence}.${extension}`;
+            let collisionIndex = 1;
+            while (existingNames.includes(name)) {
+              collisionIndex += 1;
+              name = `${postBaseName}-${sequence}-${collisionIndex}.${extension}`;
+            }
+            return name;
+          };
+
+          let candidateName: string;
+
+          if (match.origin === 'local') {
+            // 本地文件：直接复制到 source/images，保留原始字节
+            const localSourcePath = resolveLocalImagePath(match.src);
+            const extension = inferImageExtension(localSourcePath, null);
+            candidateName = buildCandidateName(extension);
+            await copyLocalImageToSourceImages(localSourcePath, `${imagesDirectoryPath}/${candidateName}`);
+          } else {
+            // 远程图片：下载后写入
+            const { bytes, contentType } = await downloadRemoteImage(match.src);
+            const extension = inferImageExtension(match.src, contentType);
+            candidateName = buildCandidateName(extension);
+            await writeRemoteImageToSourceImages(`${imagesDirectoryPath}/${candidateName}`, bytes);
           }
 
-          const destinationPath = `${imagesDirectoryPath}/${candidateName}`;
-          await writeRemoteImageToSourceImages(destinationPath, bytes);
           existingNames.push(candidateName);
 
           const referenceUrl = getImageReferenceUrl(candidateName);
@@ -1274,7 +1301,9 @@ export default function Home() {
       } else {
         toast({
           title: t.failed,
-          description: language === 'zh' ? '图片提取失败，请检查网络或图片地址' : 'Image extraction failed, check network or image URLs',
+          description: language === 'zh'
+            ? `图片提取失败：${failedSources.length} 张未能获取（本地文件可能已被删除/移动，或网络图片无法访问）`
+            : `Image extraction failed: ${failedSources.length} source(s) unreachable (local file missing/moved, or network image unavailable)`,
           variant: 'error',
         });
       }
@@ -4955,8 +4984,8 @@ const newContent = content.replace(/^---\n[\s\S]*?\n---/, `---\n${frontMatter}\n
                             onClick={handleExtractImages}
                             disabled={isLoading || isExtractingImages || !selectedPost || !isElectron}
                             title={language === 'zh'
-                              ? '提取文章中的外部网络图片到 source/images，并替换为本地引用'
-                              : 'Extract external images in the post to source/images and replace references'}
+                              ? '提取文章中的图片（网络链接 / 本地文件路径）到 source/images，并替换为本地引用'
+                              : 'Extract images (remote URLs / local file paths) in the post to source/images and replace references'}
                           >
                             {isExtractingImages ? (
                               <RefreshCw className="w-4 h-4 mr-2 animate-spin" />
