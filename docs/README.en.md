@@ -268,10 +268,18 @@ This project uses the [MIT](https://choosealicense.com/licenses/mit/) license. P
 
 # Changelog
 For more logs, please check releases
-## v3.9.0 (Latest)
+## v3.9.1 (Latest)
+- Fixed **the editor flashing and falling back to the post list right after opening an article**
+  - Root cause: the main process `did-fail-load` handler did not distinguish main frame from sub-frames. The giscus comment iframe in the preview pane is refused by CSP on `file://` pages (`ERR_BLOCKED_BY_RESPONSE`), and that sub-frame failure still triggered a full-window `loadFile` reload
+  - Fix: `did-fail-load` now only handles main-frame failures, ignores sub-frames and `ERR_ABORTED (-3)`, and retries the fallback load at most once
+  - The desktop app no longer embeds the giscus iframe that can never load, and shows a hint to view comments in a browser or on the deployed site instead
+- Fixed **editor input not syncing to the live snapshot**: `onChange` was wired straight to `setPostContent`, which could make auto-save write stale content
+
+## v3.9.0
 - Fixed **all command executions failing on Windows** (git operations, creating posts, pushing, etc. failing with `TerminatorExpectedAtEndOfString`)
   - Root cause: the `""` double-quote escaping used for `powershell -Command "..."` is not honored by PowerShell's native command-line parsing after passing through cmd.exe, leaving quotes unbalanced
   - Fix: commands are now passed via `powershell -EncodedCommand` (UTF-16LE Base64), eliminating quote escaping entirely and fully supporting Unicode content such as Chinese post titles
+  - Also fixed an **auto-save closure race**: auto-save now reads the live snapshot (ref) and is suppressed while switching posts, so stale content can no longer overwrite a newly opened article
 
 ## v3.8.x
 - **AI Assistant Diagnosis**: describe a problem and get AI-powered cause analysis & step-by-step solutions using software/system/project-log context

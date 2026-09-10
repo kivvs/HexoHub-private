@@ -64,11 +64,7 @@ server.log
 .idea/
 *.swp
 *.swo
-./workbuddy/
 .workbuddy/
-
-# 根目录遗留的旧版本安装包（正式产物发布在 GitHub Releases）
-/HexoHub-*-Windows-*.exe
 
 # OS
 Thumbs.db

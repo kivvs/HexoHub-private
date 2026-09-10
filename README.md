@@ -213,10 +213,18 @@ i18n.init({
 
 # 更改日志
 更多日志请移步release查看
-## v3.9.0（最新）
+## v3.9.1（最新）
+- 修复 **打开文章编辑器后闪一下就退回文章列表**的问题
+  - 根因：主进程 `did-fail-load` 未区分主/子框架，预览区 giscus 评论 iframe 在 `file://` 页面下被 CSP 拒绝加载（`ERR_BLOCKED_BY_RESPONSE`），该事件却触发了整页 `loadFile` 重载
+  - 方案：`did-fail-load` 仅处理主框架失败，忽略子框架与 `ERR_ABORTED(-3)`，备用加载只重试一次
+  - 桌面端不再嵌入必然失败的 giscus 评论 iframe，改为提示在浏览器/线上查看评论
+- 修复 **编辑器输入未同步实时快照**：`onChange` 直连 `setPostContent`，导致自动保存可能写入旧内容
+
+## v3.9.0
 - 修复 **Windows 下所有命令执行失败**（`git` 操作、新建文章、推送等报 `字符串缺少终止符: "` / `TerminatorExpectedAtEndOfString`）的问题
   - 根因：命令经 cmd.exe → powershell.exe 两层解析时，`""` 双引号转义不被 PowerShell 原生参数解析识别，内层引号失配
   - 方案：命令包装改用 `powershell -EncodedCommand`（UTF-16LE Base64）传递，彻底规避引号转义，同时完整支持中文标题等 Unicode 内容
+  - 同时修复**自动保存闭包竞态**：自动保存改读实时快照（ref），并在切换文章期间抑制保存，避免旧内容覆盖新文章
 
 ## v3.8.x
 - 新增 **AI 辅助诊断**：描述问题即可获得结合软件/系统/项目日志的 AI 原因分析与解决步骤

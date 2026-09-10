@@ -306,6 +306,38 @@ export default function Home() {
   const [splitRatio, setSplitRatio] = useState<number>(0.5); // 编辑器和预览框的宽度比例，默认为50%
   const [isDragging, setIsDragging] = useState<boolean>(false); // 是否正在拖动分隔条
 
+  // ---------------------------------------------------------------------------
+  // 编辑器内容/当前文章的实时快照 ref
+  // 自动保存定时器是在某一刻创建的，其回调会捕获当时的闭包。
+  // 若直接读取闭包中的 postContent / selectedPost，切换文章或继续输入后，
+  // 定时器仍持有旧值，会把旧内容写回（甚至覆盖新文章），表现为「内容丢失/回退」。
+  // 这里用 ref 保存最新值，定时器回调始终读取 ref.current，从根本上消除竞态。
+  // ---------------------------------------------------------------------------
+  const postContentRef = React.useRef<string>('');
+  const selectedPostRef = React.useRef<Post | null>(null);
+  // 标记「正在切换文章」：切换期间抑制一切自动保存，避免旧定时器写错文件
+  const isSwitchingPostRef = React.useRef<boolean>(false);
+  // 最近一次成功保存到磁盘的内容，用于跳过无变化的自动保存
+  const lastSavedContentRef = React.useRef<string>('');
+
+  // 统一的编辑器内容更新入口：同时同步 state 与 ref
+  // 所有对 postContent 的写入都应经过此函数，保证 ref 始终是最新值，
+  // 这样自动保存定时器读取 ref.current 时不会拿到过期内容。
+  const updatePostContent = React.useCallback((next: string | ((prev: string) => string)) => {
+    setPostContent(prev => {
+      const resolved = typeof next === 'function' ? next(prev) : next;
+      postContentRef.current = resolved;
+      return resolved;
+    });
+  }, []);
+
+  // 统一的当前文章更新入口：同时同步 state 与 ref
+  // 关闭/切换文章时也要清空 ref，否则定时器可能把内容写到已关闭的文章
+  const updateSelectedPost = React.useCallback((post: Post | null) => {
+    selectedPostRef.current = post;
+    setSelectedPost(post);
+  }, []);
+
   // 获取当前语言的文本
   const t = getTexts(language);
   
@@ -345,7 +377,14 @@ export default function Home() {
     // 设置新的定时器
     if (selectedPost && postContent) {
       const timer = setInterval(() => {
-        savePost();
+        // 切换文章期间不保存，避免旧定时器把内容写错文件
+        if (isSwitchingPostRef.current) return;
+        // 始终使用 ref 读取最新内容与当前文章，避免闭包旧值竞态
+        const latestPost = selectedPostRef.current;
+        const latestContent = postContentRef.current;
+        if (!latestPost || latestContent === '') return;
+        if (latestContent === lastSavedContentRef.current) return; // 无变化则跳过
+        savePostWith(latestPost, latestContent);
       }, autoSaveInterval * 60 * 1000); // 转换为毫秒
       setAutoSaveTimer(timer);
     }
@@ -785,7 +824,7 @@ export default function Home() {
     const colorTag = `<font color="${color}">${stripped}</font>`;
 
     const newValue = postContent.substring(0, start) + colorTag + postContent.substring(end);
-    setPostContent(newValue);
+    updatePostContent(newValue);
     setCurrentTextColor(color);
 
     setTimeout(() => {
@@ -813,7 +852,7 @@ export default function Home() {
     if (cleaned === selectedText) return;
 
     const newValue = postContent.substring(0, start) + cleaned + postContent.substring(end);
-    setPostContent(newValue);
+    updatePostContent(newValue);
     setCurrentTextColor('');
 
     setTimeout(() => {
@@ -836,7 +875,7 @@ export default function Home() {
       });
       return;
     }
-    setPostContent(cleaned);
+    updatePostContent(cleaned);
     toast({
       title: language === 'zh' ? '格式已清理' : 'Format cleaned',
       description: language === 'zh' ? '已移除富文本样式标签，保留文字内容' : 'Removed rich text style tags, kept the text content',
@@ -866,8 +905,8 @@ export default function Home() {
     setIsValidHexoProject(false);
     setValidationMessage('');
     setPosts([]);
-    setSelectedPost(null);
-    setPostContent('');
+    updateSelectedPost(null);
+    updatePostContent('');
   };
   
   // 处理自动更新设置变化
@@ -1220,7 +1259,7 @@ export default function Home() {
 
         // 替换正文中的引用
         const newContent = replaceImageSources(postContent, replacements);
-        setPostContent(newContent);
+        updatePostContent(newContent);
         await ipcRenderer.invoke('write-file', selectedPost.path, newContent);
 
         await loadImageFiles(hexoPath);
@@ -1476,14 +1515,14 @@ export default function Home() {
       const start = textarea.selectionStart;
       const end = textarea.selectionEnd;
       const newValue = postContent.substring(0, start) + insertText + postContent.substring(end);
-      setPostContent(newValue);
+      updatePostContent(newValue);
 
       setTimeout(() => {
         textarea.selectionStart = textarea.selectionEnd = start + insertText.length;
         textarea.focus();
       }, 0);
     } else {
-      setPostContent(prev => `${prev}${prev.endsWith('\n') || prev.length === 0 ? '' : '\n'}${insertText}`);
+      updatePostContent(prev => `${prev}${prev.endsWith('\n') || prev.length === 0 ? '' : '\n'}${insertText}`);
     }
 
     setShowImagePickerDialog(false);
@@ -2187,13 +2226,24 @@ export default function Home() {
   const selectPost = async (post: Post) => {
     if (!isElectron) return;
 
-    setSelectedPost(post);
+    // 进入切换态：抑制自动保存，防止旧定时器用旧内容覆盖目标文件
+    isSwitchingPostRef.current = true;
+    // 清除现有自动保存定时器
+    if (autoSaveTimer) {
+      clearInterval(autoSaveTimer);
+      setAutoSaveTimer(null);
+    }
+
+    updateSelectedPost(post);
     setIsLoading(true);
 
     try {
       const ipcRenderer = await getIpcRenderer();
       const content = await ipcRenderer.invoke('read-file', post.path);
-      setPostContent(content);
+      // 切换期间若已切到别的文章，丢弃过期响应，避免内容错乱
+      if (selectedPostRef.current?.path !== post.path) return;
+      updatePostContent(content);
+      lastSavedContentRef.current = content; // 刚从磁盘读取，视为已保存状态
     } catch (error) {
       console.error('读取文章失败:', error);
       const readErrorResult = {
@@ -2206,7 +2256,8 @@ export default function Home() {
       setCommandResult(readErrorResult);
     } finally {
       setIsLoading(false);
-      // 选择文章后设置自动保存定时器
+      // 退出切换态，再启动针对新文章的自动保存定时器
+      isSwitchingPostRef.current = false;
       setupAutoSaveTimer();
     }
   };
@@ -2214,11 +2265,22 @@ export default function Home() {
   // 保存文章
   const savePost = async () => {
     if (!isElectron || !selectedPost) return;
+    // 从 ref 读取最新内容，避免因闭包/渲染时序导致的旧值覆盖
+    await savePostWith(selectedPost, postContentRef.current);
+  };
+
+  // 保存指定文章到指定内容（显式传参，规避闭包旧值问题）
+  // 自动保存与手动保存共用此实现，确保写入的永远是「当时最新的」文章与内容
+  const savePostWith = async (post: Post, content: string) => {
+    if (!isElectron || !post) return;
 
     setIsLoading(true);
     try {
       const ipcRenderer = await getIpcRenderer();
-      await ipcRenderer.invoke('write-file', selectedPost.path, postContent);
+      await ipcRenderer.invoke('write-file', post.path, content);
+
+      // 记录已保存内容，供自动保存比对，避免重复写入
+      lastSavedContentRef.current = content;
 
       const saveResult = {
         success: true,
@@ -2228,19 +2290,19 @@ export default function Home() {
       };
       setCommandLogs(prev => [...prev, saveResult]);
       setCommandResult(saveResult);
-      
+
       // 显示成功通知
       toast({
         title: t.success,
         description: t.articleSaveSuccess,
         variant: 'success',
       });
-      
+
       // 如果是服务器预览模式，触发预览框强制刷新
       if (previewMode === 'server' && editorMode === 'mode2') {
         setForcePreviewRefresh(true);
       }
-      
+
       // 保存后重新提取标签和分类
       await extractTagsAndCategories(posts);
     } catch (error) {
@@ -2253,7 +2315,7 @@ export default function Home() {
       };
       setCommandLogs(prev => [...prev, saveErrorResult]);
       setCommandResult(saveErrorResult);
-      
+
       // 显示错误通知
       toast({
         title: t.failed,
@@ -2287,8 +2349,8 @@ export default function Home() {
       setCommandLogs(prev => [...prev, deleteResult]);
       setCommandResult(deleteResult);
 
-      setSelectedPost(null);
-      setPostContent('');
+      updateSelectedPost(null);
+      updatePostContent('');
       await loadPosts(hexoPath);
       
       // 显示成功通知
@@ -2345,8 +2407,8 @@ export default function Home() {
 
       // 如果当前选中的文章在被删除的文章中，清空选择
       if (selectedPost && postsToDelete.some(p => p.path === selectedPost.path)) {
-        setSelectedPost(null);
-        setPostContent('');
+        updateSelectedPost(null);
+        updatePostContent('');
       }
 
       await loadPosts(hexoPath);
@@ -2443,7 +2505,7 @@ const newContent = content.replace(/^---\n[\s\S]*?\n---/, `---\n${frontMatter}\n
       // 如果当前选中的文章在被更新的文章中，重新加载内容
       if (selectedPost && postsToUpdate.some(p => p.path === selectedPost.path)) {
         const content = await ipcRenderer.invoke('read-file', selectedPost.path);
-        setPostContent(content);
+        updatePostContent(content);
       }
       
       // 重新提取标签和分类
@@ -2525,7 +2587,7 @@ const newContent = content.replace(/^---\n[\s\S]*?\n---/, `---\n${frontMatter}\n
       // 如果当前选中的文章在被更新的文章中，重新加载内容
       if (selectedPost && postsToUpdate.some(p => p.path === selectedPost.path)) {
         const content = await ipcRenderer.invoke('read-file', selectedPost.path);
-        setPostContent(content);
+        updatePostContent(content);
       }
       
       // 重新提取标签和分类
@@ -2567,8 +2629,8 @@ const newContent = content.replace(/^---\n[\s\S]*?\n---/, `---\n${frontMatter}\n
 
       // 如果删除的是当前选中的文章，清空选择
       if (selectedPost && selectedPost.path === postToDelete.path) {
-        setSelectedPost(null);
-        setPostContent('');
+        updateSelectedPost(null);
+        updatePostContent('');
       }
       
       await loadPosts(hexoPath);
@@ -2656,7 +2718,7 @@ const newContent = content.replace(/^---\n[\s\S]*?\n---/, `---\n${frontMatter}\n
         // 如果更新的是当前选中的文章，重新加载内容
         if (selectedPost && selectedPost.path === postToUpdate.path) {
           const content = await ipcRenderer.invoke('read-file', selectedPost.path);
-          setPostContent(content);
+          updatePostContent(content);
         }
         
         // 重新提取标签和分类
@@ -2728,7 +2790,7 @@ const newContent = content.replace(/^---\n[\s\S]*?\n---/, `---\n${frontMatter}\n
         // 如果更新的是当前选中的文章，重新加载内容
         if (selectedPost && selectedPost.path === postToUpdate.path) {
           const content = await ipcRenderer.invoke('read-file', selectedPost.path);
-          setPostContent(content);
+          updatePostContent(content);
         }
         
         // 重新提取标签和分类
@@ -3912,7 +3974,7 @@ const newContent = content.replace(/^---\n[\s\S]*?\n---/, `---\n${frontMatter}\n
               variant={mainView === 'images' ? 'default' : 'outline'}
               size="sm"
               onClick={() => {
-                setSelectedPost(null);
+                updateSelectedPost(null);
                 setMainView('images');
               }}
               disabled={!isValidHexoProject}
@@ -4120,7 +4182,7 @@ const newContent = content.replace(/^---\n[\s\S]*?\n---/, `---\n${frontMatter}\n
                 size="sm"
                 className="w-full justify-start"
                 onClick={() => {
-                  setSelectedPost(null);
+                  updateSelectedPost(null);
                   setMainView('posts');
                 }}
                 disabled={!isValidHexoProject || isLoading}
@@ -4133,7 +4195,7 @@ const newContent = content.replace(/^---\n[\s\S]*?\n---/, `---\n${frontMatter}\n
                 size="sm"
                 className="w-full justify-start"
                 onClick={() => {
-                  setSelectedPost(null);
+                  updateSelectedPost(null);
                   setMainView('images');
                 }}
                 disabled={!isValidHexoProject || isLoading}
@@ -4161,7 +4223,7 @@ const newContent = content.replace(/^---\n[\s\S]*?\n---/, `---\n${frontMatter}\n
                 size="sm"
                 className="w-full justify-start"
                 onClick={() => {
-                  setSelectedPost(null);
+                  updateSelectedPost(null);
                   setMainView('statistics');
                 }}
                 disabled={!isValidHexoProject || isLoading}
@@ -4180,11 +4242,11 @@ const newContent = content.replace(/^---\n[\s\S]*?\n---/, `---\n${frontMatter}\n
             ga4PropertyId={ga4PropertyId}
             ga4ServiceAccountJson={ga4ServiceAccountJson}
             onOpenGiscusAnalytics={() => {
-              setSelectedPost(null);
+              updateSelectedPost(null);
               setMainView('giscus-analytics');
             }}
             onOpenGa4Analytics={() => {
-              setSelectedPost(null);
+              updateSelectedPost(null);
               setMainView('ga4-analytics');
             }}
           />
@@ -4203,7 +4265,7 @@ const newContent = content.replace(/^---\n[\s\S]*?\n---/, `---\n${frontMatter}\n
                 size="sm"
                 className="w-full justify-start"
                 onClick={() => {
-                  setSelectedPost(null);
+                  updateSelectedPost(null);
                   setMainView('blog-theme');
                 }}
                 disabled={!isValidHexoProject || isLoading}
@@ -4229,7 +4291,7 @@ const newContent = content.replace(/^---\n[\s\S]*?\n---/, `---\n${frontMatter}\n
                 size="sm"
                 className="w-full justify-start"
                 onClick={() => {
-                  setSelectedPost(null);
+                  updateSelectedPost(null);
                   setMainView('settings');
                 }}
                 disabled={isLoading}
@@ -4242,7 +4304,7 @@ const newContent = content.replace(/^---\n[\s\S]*?\n---/, `---\n${frontMatter}\n
                 size="sm"
                 className="w-full justify-start"
                 onClick={() => {
-                  setSelectedPost(null);
+                  updateSelectedPost(null);
                   setMainView('logs');
                 }}
                 disabled={isLoading}
@@ -4736,11 +4798,11 @@ const newContent = content.replace(/^---\n[\s\S]*?\n---/, `---\n${frontMatter}\n
                               if (isTauri()) {
                                 const { invoke } = await import('@tauri-apps/api/core');
                                 const content = await invoke('read_file', { filePath: selectedPost.path });
-                                setPostContent(content as string);
+                                updatePostContent(content as string);
                               } else {
                                 const ipcRenderer = await getIpcRenderer();
                                 const content = await ipcRenderer.invoke('read-file', selectedPost.path);
-                                setPostContent(content);
+                                updatePostContent(content);
                               }
 
                               setIsUsingExternalEditor(false);
@@ -4773,7 +4835,7 @@ const newContent = content.replace(/^---\n[\s\S]*?\n---/, `---\n${frontMatter}\n
                               if (document.fullscreenElement) {
                                 document.exitFullscreen();
                               }
-                              setSelectedPost(null);
+                              updateSelectedPost(null);
                             }}
                             disabled={isLoading}
                           >
@@ -4969,7 +5031,7 @@ const newContent = content.replace(/^---\n[\s\S]*?\n---/, `---\n${frontMatter}\n
                           const start = textarea.selectionStart;
                           const insertText = '# ';
                           const newValue = postContent.substring(0, start) + insertText + postContent.substring(textarea.selectionEnd);
-                          setPostContent(newValue);
+                          updatePostContent(newValue);
                           setTimeout(() => {
                             textarea.selectionStart = textarea.selectionEnd = start + insertText.length;
                             textarea.focus();
@@ -4984,7 +5046,7 @@ const newContent = content.replace(/^---\n[\s\S]*?\n---/, `---\n${frontMatter}\n
                           const start = textarea.selectionStart;
                           const insertText = '## ';
                           const newValue = postContent.substring(0, start) + insertText + postContent.substring(textarea.selectionEnd);
-                          setPostContent(newValue);
+                          updatePostContent(newValue);
                           setTimeout(() => {
                             textarea.selectionStart = textarea.selectionEnd = start + insertText.length;
                             textarea.focus();
@@ -4999,7 +5061,7 @@ const newContent = content.replace(/^---\n[\s\S]*?\n---/, `---\n${frontMatter}\n
                           const start = textarea.selectionStart;
                           const insertText = '### ';
                           const newValue = postContent.substring(0, start) + insertText + postContent.substring(textarea.selectionEnd);
-                          setPostContent(newValue);
+                          updatePostContent(newValue);
                           setTimeout(() => {
                             textarea.selectionStart = textarea.selectionEnd = start + insertText.length;
                             textarea.focus();
@@ -5065,7 +5127,7 @@ const newContent = content.replace(/^---\n[\s\S]*?\n---/, `---\n${frontMatter}\n
                           const selectedText = postContent.substring(start, end);
                           const wrappedText = '**' + selectedText + '**';
                           const newValue = postContent.substring(0, start) + wrappedText + postContent.substring(end);
-                          setPostContent(newValue);
+                          updatePostContent(newValue);
                           setTimeout(() => {
                             if (selectedText.length === 0) {
                               const newPos = start + 2;
@@ -5088,7 +5150,7 @@ const newContent = content.replace(/^---\n[\s\S]*?\n---/, `---\n${frontMatter}\n
                           const selectedText = postContent.substring(start, end);
                           const wrappedText = '*' + selectedText + '*';
                           const newValue = postContent.substring(0, start) + wrappedText + postContent.substring(end);
-                          setPostContent(newValue);
+                          updatePostContent(newValue);
                           setTimeout(() => {
                             if (selectedText.length === 0) {
                               const newPos = start + 1;
@@ -5111,7 +5173,7 @@ const newContent = content.replace(/^---\n[\s\S]*?\n---/, `---\n${frontMatter}\n
                           const selectedText = postContent.substring(start, end);
                           const wrappedText = '`' + selectedText + '`';
                           const newValue = postContent.substring(0, start) + wrappedText + postContent.substring(end);
-                          setPostContent(newValue);
+                          updatePostContent(newValue);
                           setTimeout(() => {
                             if (selectedText.length === 0) {
                               const newPos = start + 1;
@@ -5135,7 +5197,7 @@ const newContent = content.replace(/^---\n[\s\S]*?\n---/, `---\n${frontMatter}\n
                           const start = textarea.selectionStart;
                           const insertText = ' - ';
                           const newValue = postContent.substring(0, start) + insertText + postContent.substring(textarea.selectionEnd);
-                          setPostContent(newValue);
+                          updatePostContent(newValue);
                           setTimeout(() => {
                             textarea.selectionStart = textarea.selectionEnd = start + insertText.length;
                             textarea.focus();
@@ -5150,7 +5212,7 @@ const newContent = content.replace(/^---\n[\s\S]*?\n---/, `---\n${frontMatter}\n
                           const start = textarea.selectionStart;
                           const insertText = ' 1. ';
                           const newValue = postContent.substring(0, start) + insertText + postContent.substring(textarea.selectionEnd);
-                          setPostContent(newValue);
+                          updatePostContent(newValue);
                           setTimeout(() => {
                             textarea.selectionStart = textarea.selectionEnd = start + insertText.length;
                             textarea.focus();
@@ -5170,7 +5232,7 @@ const newContent = content.replace(/^---\n[\s\S]*?\n---/, `---\n${frontMatter}\n
                           const selectedText = postContent.substring(start, end);
                           const wrappedText = '[' + selectedText + '](url)';
                           const newValue = postContent.substring(0, start) + wrappedText + postContent.substring(end);
-                          setPostContent(newValue);
+                          updatePostContent(newValue);
                           setTimeout(() => {
                             if (selectedText.length === 0) {
                               const newPos = start + 1;
@@ -5204,7 +5266,7 @@ const newContent = content.replace(/^---\n[\s\S]*?\n---/, `---\n${frontMatter}\n
 `;
 
                           const newValue = postContent.substring(0, start) + insertText + postContent.substring(textarea.selectionEnd);
-                          setPostContent(newValue);
+                          updatePostContent(newValue);
                           setTimeout(() => {
                             textarea.selectionStart = textarea.selectionEnd = start + insertText.length;
                             textarea.focus();
@@ -5226,7 +5288,7 @@ ${selectedText}
 \`\`\`
 `;
                           const newValue = postContent.substring(0, start) + codeBlock + postContent.substring(textarea.selectionEnd);
-                          setPostContent(newValue);
+                          updatePostContent(newValue);
                           setTimeout(() => {
                             textarea.selectionStart = textarea.selectionEnd = start + codeBlock.length;
                             textarea.focus();
@@ -5246,7 +5308,7 @@ ${selectedText}
                           if (!selectedText) {
                             const insertText = '> ';
                             const newValue = postContent.substring(0, start) + insertText + postContent.substring(end);
-                            setPostContent(newValue);
+                            updatePostContent(newValue);
                             setTimeout(() => {
                               textarea.selectionStart = textarea.selectionEnd = start + insertText.length;
                               textarea.focus();
@@ -5258,7 +5320,7 @@ ${selectedText}
                           const lines = selectedText.split('\n');
                           const quotedLines = lines.map(line => '> ' + line).join('\n');
                           const newValue = postContent.substring(0, start) + quotedLines + postContent.substring(end);
-                          setPostContent(newValue);
+                          updatePostContent(newValue);
                           setTimeout(() => {
                             textarea.selectionStart = start;
                             textarea.selectionEnd = start + quotedLines.length;
@@ -5274,7 +5336,7 @@ ${selectedText}
                           const start = textarea.selectionStart;
                           const insertText = '---';
                           const newValue = postContent.substring(0, start) + insertText + postContent.substring(textarea.selectionEnd);
-                          setPostContent(newValue);
+                          updatePostContent(newValue);
                           setTimeout(() => {
                             textarea.selectionStart = textarea.selectionEnd = start + insertText.length;
                             textarea.focus();
@@ -5308,11 +5370,11 @@ ${selectedText}
                               if (isTauri()) {
                                 const { invoke } = await import('@tauri-apps/api/core');
                                 const content = await invoke('read_file', { filePath: selectedPost.path });
-                                setPostContent(content as string);
+                                updatePostContent(content as string);
                               } else {
                                 const ipcRenderer = await getIpcRenderer();
                                 const content = await ipcRenderer.invoke('read-file', selectedPost.path);
-                                setPostContent(content);
+                                updatePostContent(content);
                               }
 
                               setIsUsingExternalEditor(false);
@@ -5349,7 +5411,7 @@ ${selectedText}
                         <div className="h-full overflow-hidden">
                           <MarkdownEditorWrapper
                             value={postContent}
-                            onChange={setPostContent}
+                            onChange={updatePostContent}
                             onSave={savePost}
                             isLoading={isLoading}
                             language={language}
@@ -5486,7 +5548,7 @@ ${selectedText}
                         <div className="h-full overflow-hidden">
                           <MarkdownEditorWrapper
                             value={postContent}
-                            onChange={setPostContent}
+                            onChange={updatePostContent}
                             onSave={savePost}
                             isLoading={isLoading}
                             language={language}

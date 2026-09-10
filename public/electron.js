@@ -225,18 +225,37 @@ function createWindow() {
   });
 
   // 添加错误处理
-  mainWindow.webContents.on('did-fail-load', (event, errorCode, errorDescription, validatedURL) => {
-    console.log('加载失败:', {
+  // 关键：did-fail-load 对「主框架」和「子框架（iframe）」都会触发。
+  // 预览区的 giscus 评论框等第三方 iframe 在 file:// 页面下必然被 CSP 拒绝嵌入，
+  // 若此处不区分主/子框架就 loadFile，任何一个 iframe 失败都会把整个应用重载，
+  // 表现为「打开文章编辑器后闪一下就退回文章列表」。
+  let hasRetriedMainLoad = false;
+  mainWindow.webContents.on('did-fail-load', (event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    // 子框架失败一律忽略，绝不重载应用
+    if (isMainFrame === false) {
+      console.warn('子框架加载失败（已忽略，不重载应用）:', { errorCode, errorDescription, validatedURL });
+      return;
+    }
+    // -3 = ERR_ABORTED：正常的导航被取消/重定向，并非真正的加载失败
+    if (errorCode === -3) {
+      return;
+    }
+
+    console.log('主框架加载失败:', {
       errorCode,
       errorDescription,
       validatedURL,
       __dirname,
       expectedPath: path.join(__dirname, '../out/index.html')
     });
-    
-    // 尝试备用加载方式
-    const backupPath = path.resolve(__dirname, '../out/index.html');
 
+    // 尝试备用加载方式：只重试一次，避免失败→重载→再失败的死循环
+    const backupPath = path.resolve(__dirname, '../out/index.html');
+    if (hasRetriedMainLoad) {
+      console.error('主框架二次加载仍失败，放弃重试:', backupPath);
+      return;
+    }
+    hasRetriedMainLoad = true;
     mainWindow.loadFile(backupPath);
   });
 

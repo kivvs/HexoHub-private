@@ -41,7 +41,7 @@ interface GiscusCommentsProps {
 function GiscusComments({ repo = '', category = '', token = '', term, language }: GiscusCommentsProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [embedConfig, setEmbedConfig] = useState<GiscusEmbedConfig | null>(null);
-  const [status, setStatus] = useState<'idle' | 'loading' | 'ready' | 'error' | 'not-configured'>('idle');
+  const [status, setStatus] = useState<'idle' | 'loading' | 'ready' | 'error' | 'not-configured' | 'unsupported'>('idle');
   const [error, setError] = useState('');
 
   useEffect(() => {
@@ -50,6 +50,16 @@ function GiscusComments({ repo = '', category = '', token = '', term, language }
     const loadConfig = async () => {
       if (!repo.trim() || !token.trim()) {
         setStatus('not-configured');
+        setEmbedConfig(null);
+        return;
+      }
+
+      // 桌面端（Electron/Tauri）以 file:// 加载本地 out/index.html，
+      // 页面 origin 为 null，giscus 会以 CSP frame-ancestors 拒绝被嵌入，
+      // iframe 必然加载失败（ERR_BLOCKED_BY_RESPONSE）。
+      // 这里直接跳过嵌入，避免产生注定失败、且可能连带影响宿主页面的请求。
+      if (typeof window !== 'undefined' && window.location.protocol === 'file:') {
+        setStatus('unsupported');
         setEmbedConfig(null);
         return;
       }
@@ -132,6 +142,12 @@ function GiscusComments({ repo = '', category = '', token = '', term, language }
       ) : status === 'error' ? (
         <div className="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-700 dark:border-red-900 dark:bg-red-950/30 dark:text-red-300">
           {language === 'zh' ? '评论框加载失败：' : 'Failed to load comments: '}{error}
+        </div>
+      ) : status === 'unsupported' ? (
+        <div className="rounded-lg border border-dashed p-4 text-sm text-muted-foreground">
+          {language === 'zh'
+            ? '桌面端预览不支持内嵌 Giscus 评论（本地文件页面会被 giscus 的 CSP 拒绝嵌入）。请在浏览器预览或部署后查看评论。'
+            : 'Giscus comments cannot be embedded in the desktop preview (local file pages are blocked by giscus CSP). Preview in a browser or on the deployed site.'}
         </div>
       ) : (
         <div ref={containerRef} className="giscus min-h-24" />
